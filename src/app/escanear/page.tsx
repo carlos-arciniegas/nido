@@ -1,11 +1,14 @@
 "use client";
 
-import React, { useRef, useState } from "react";
+import React, { useRef, useState, useSyncExternalStore } from "react";
+import Link from "next/link";
 import {
   AlertCircle,
   Camera,
   ClipboardPaste,
+  Cpu,
   FileText,
+  Settings,
   Sparkles,
   Upload,
 } from "lucide-react";
@@ -15,11 +18,19 @@ import {
   extractTextFromFile,
   SAMPLE_RECEIPT_TEXT,
 } from "@/lib/ocr/browser-ocr";
+import {
+  getGeminiConfig,
+  getGeminiServerSnapshot,
+  subscribeGeminiConfig,
+} from "@/lib/ocr/gemini-config";
+import { extractReceiptWithGemini } from "@/lib/ocr/gemini-ocr";
 import { matchParsedLinesToInventory } from "@/lib/ocr/item-matcher";
-import { parseReceiptText } from "@/lib/ocr/receipt-parser";
-import type { ReceiptImportDraft } from "@/lib/types";
+import { parseReceiptText, type ParsedReceipt } from "@/lib/ocr/receipt-parser";
+import { CURRENCIES, type ReceiptImportDraft } from "@/lib/types";
 
 type Step = "upload" | "processing" | "preview";
+
+const emptySubscribe = () => () => {};
 
 export default function EscanearPage() {
   const { state } = useNido();
@@ -38,11 +49,36 @@ export default function EscanearPage() {
   const [draft, setDraft] = useState<ReceiptImportDraft | null>(null);
   const [previewUrls, setPreviewUrls] = useState<string[]>([]);
 
-  function buildDraftFromText(
+  const geminiConfig = useSyncExternalStore(
+    subscribeGeminiConfig,
+    getGeminiConfig,
+    getGeminiServerSnapshot
+  );
+  const geminiLoaded = useSyncExternalStore(
+    emptySubscribe,
+    () => true,
+    () => false
+  );
+  const [engineOverride, setEngineOverride] = useState<"gemini" | "local" | null>(
+    null
+  );
+  const engine: "gemini" | "local" =
+    engineOverride ?? (geminiConfig.apiKey ? "gemini" : "local");
+
+  const [activeProcessingEngine, setActiveProcessingEngine] = useState<
+    "gemini" | "local"
+  >("local");
+  const [lastFile, setLastFile] = useState<File | null>(null);
+  const [lastFailedEngine, setLastFailedEngine] = useState<
+    "gemini" | "local" | null
+  >(null);
+
+  function buildDraftFromParsed(
+    parsed: ParsedReceipt,
     rawText: string,
-    sourceType: "image" | "pdf" | "manual"
+    sourceType: "image" | "pdf" | "manual",
+    detectedCurrency: string | null = null
   ): ReceiptImportDraft {
-    const parsed = parseReceiptText(rawText);
     const matchedLines = matchParsedLinesToInventory(
       parsed.lines,
       state.inventory
@@ -51,11 +87,15 @@ export default function EscanearPage() {
       Math.round(
         matchedLines.reduce((sum, l) => sum + l.totalPrice, 0) * 100
       ) / 100;
+    const validCurrency =
+      detectedCurrency && CURRENCIES.some((c) => c.code === detectedCurrency)
+        ? detectedCurrency
+        : state.household.currency;
 
     return {
       storeName: parsed.storeName,
       purchasedAt: parsed.purchasedAt,
-      currency: state.household.currency,
+      currency: validCurrency,
       totalAmount: parsed.detectedTotal ?? fallbackTotal,
       sourceType,
       rawOcrText: rawText,
@@ -63,23 +103,61 @@ export default function EscanearPage() {
     };
   }
 
-  async function processFile(file: File) {
+  function buildDraftFromText(
+    rawText: string,
+    sourceType: "image" | "pdf" | "manual"
+  ): ReceiptImportDraft {
+    return buildDraftFromParsed(parseReceiptText(rawText), rawText, sourceType);
+  }
+
+  async function processFile(
+    file: File,
+    forceEngine?: "gemini" | "local"
+  ) {
+    const selectedEngine =
+      forceEngine ??
+      (engine === "gemini" && geminiConfig.apiKey ? "gemini" : "local");
+
+    setLastFile(file);
+    setLastFailedEngine(null);
     setErrorMsg(null);
+    setActiveProcessingEngine(selectedEngine);
     setStep("processing");
     setProgressPct(5);
     setProgressStage(`Analizando ${file.name}...`);
 
     try {
-      const result = await extractTextFromFile(file, (pct, stage) => {
-        setProgressPct(pct);
-        setProgressStage(stage);
-      });
-
-      const nextDraft = buildDraftFromText(result.text, result.sourceType);
-      setPreviewUrls(result.previewUrls);
-      setDraft(nextDraft);
-      setStep("preview");
+      if (selectedEngine === "gemini") {
+        const result = await extractReceiptWithGemini(
+          file,
+          geminiConfig.apiKey,
+          geminiConfig.model,
+          (pct, stage) => {
+            setProgressPct(pct);
+            setProgressStage(stage);
+          }
+        );
+        const nextDraft = buildDraftFromParsed(
+          result.parsed,
+          result.rawOcrText,
+          result.sourceType,
+          result.detectedCurrency
+        );
+        setPreviewUrls(result.previewUrls);
+        setDraft(nextDraft);
+        setStep("preview");
+      } else {
+        const result = await extractTextFromFile(file, (pct, stage) => {
+          setProgressPct(pct);
+          setProgressStage(stage);
+        });
+        const nextDraft = buildDraftFromText(result.text, result.sourceType);
+        setPreviewUrls(result.previewUrls);
+        setDraft(nextDraft);
+        setStep("preview");
+      }
     } catch (err) {
+      setLastFailedEngine(selectedEngine);
       setErrorMsg(
         err instanceof Error
           ? err.message
@@ -125,6 +203,7 @@ export default function EscanearPage() {
     setDraft(null);
     setPreviewUrls([]);
     setErrorMsg(null);
+    setLastFailedEngine(null);
     setProgressPct(0);
     setStep("upload");
   }
@@ -136,15 +215,120 @@ export default function EscanearPage() {
           Escanear factura
         </h1>
         <p className="text-sm text-[#6B726E]">
-          Sube una foto o PDF de tu ticket. Todo el OCR corre localmente en tu
-          navegador y siempre ves una vista previa editable antes de guardar.
+          {geminiConfig.apiKey && engine === "gemini"
+            ? "Sube una foto o PDF de tu ticket. Gemini IA extrae los productos automáticamente y siempre ves una vista previa editable antes de guardar."
+            : "Sube una foto o PDF de tu ticket. El OCR corre en tu navegador (o usa Gemini IA para fotos complejas) y siempre ves una vista previa editable antes de guardar."}
         </p>
       </div>
 
+      {geminiLoaded && step === "upload" && (
+        geminiConfig.apiKey ? (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#2F5D50]/25 bg-[#EAF5EE]/70 px-4 py-3">
+            <div className="flex items-center gap-2.5 text-sm">
+              <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#2F5D50] text-white shrink-0">
+                <Sparkles className="h-4 w-4" />
+              </div>
+              <div>
+                <div className="font-semibold text-[#1F2421]">
+                  {engine === "gemini"
+                    ? "Escaneo con Gemini IA activo"
+                    : "Usando OCR local del navegador"}
+                </div>
+                <div className="text-xs text-[#4A524D]">
+                  {engine === "gemini"
+                    ? "Lectura inteligente de fotos, columnas y abreviaturas."
+                    : "Procesamiento 100% sin conexión dentro del navegador."}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <div className="inline-flex rounded-xl border border-[#D8D2C7] bg-white p-0.5 text-xs font-semibold">
+                <button
+                  type="button"
+                  onClick={() => setEngineOverride("gemini")}
+                  className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 transition-colors cursor-pointer ${
+                    engine === "gemini"
+                      ? "bg-[#2F5D50] text-white"
+                      : "text-[#4A524D] hover:text-[#1F2421]"
+                  }`}
+                >
+                  <Sparkles className="h-3 w-3" />
+                  Gemini IA
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEngineOverride("local")}
+                  className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 transition-colors cursor-pointer ${
+                    engine === "local"
+                      ? "bg-[#2F5D50] text-white"
+                      : "text-[#4A524D] hover:text-[#1F2421]"
+                  }`}
+                >
+                  <Cpu className="h-3 w-3" />
+                  OCR local
+                </button>
+              </div>
+
+              <Link
+                href="/configuracion"
+                className="inline-flex items-center gap-1 rounded-xl border border-[#D8D2C7] bg-white px-2.5 py-1.5 text-xs font-medium text-[#4A524D] hover:bg-[#FAF8F5]"
+              >
+                <Settings className="h-3.5 w-3.5" />
+                Cambiar clave
+              </Link>
+            </div>
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#E8E4DC] bg-white px-4 py-3">
+            <div className="flex items-center gap-2.5 text-sm">
+              <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#FDF3E7] text-[#C87D32] shrink-0">
+                <Sparkles className="h-4 w-4" />
+              </div>
+              <div>
+                <div className="font-semibold text-[#1F2421]">
+                  Activa Gemini IA gratis para leer fotos de tickets con mucha mayor precisión
+                </div>
+                <div className="text-xs text-[#6B726E]">
+                  Solo necesitas una API key gratuita de Google AI Studio.
+                </div>
+              </div>
+            </div>
+            <Link
+              href="/configuracion"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[#2F5D50] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#264c41] transition-colors shrink-0"
+            >
+              Configurar API key gratis →
+            </Link>
+          </div>
+        )
+      )}
+
       {errorMsg && (
-        <div className="flex items-center gap-2 rounded-xl border border-[#C94A4A]/30 bg-[#C94A4A]/10 px-4 py-3 text-sm text-[#992F2F]">
-          <AlertCircle className="h-4 w-4 shrink-0" />
-          <span>{errorMsg}</span>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-[#C94A4A]/30 bg-[#C94A4A]/10 px-4 py-3 text-sm text-[#992F2F]">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="h-4 w-4 shrink-0" />
+            <span>{errorMsg}</span>
+          </div>
+          {lastFailedEngine === "gemini" && (
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {lastFile && (
+                <button
+                  type="button"
+                  onClick={() => void processFile(lastFile, "local")}
+                  className="rounded-lg border border-[#C94A4A]/40 bg-white px-3 py-1.5 text-xs font-semibold text-[#1F2421] hover:bg-[#FAF8F5] cursor-pointer"
+                >
+                  Reintentar con OCR local
+                </button>
+              )}
+              <Link
+                href="/configuracion"
+                className="rounded-lg bg-[#992F2F] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#7d2525]"
+              >
+                Revisar clave
+              </Link>
+            </div>
+          )}
         </div>
       )}
 
@@ -288,7 +472,9 @@ export default function EscanearPage() {
           </div>
           <div>
             <h2 className="text-lg font-bold text-[#1F2421]">
-              Leyendo tu factura en el navegador...
+              {activeProcessingEngine === "gemini"
+                ? "Analizando tu factura con Gemini IA..."
+                : "Leyendo tu factura en el navegador..."}
             </h2>
             <p className="text-sm text-[#6B726E] mt-1">{progressStage}</p>
           </div>

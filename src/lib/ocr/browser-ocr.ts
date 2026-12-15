@@ -54,7 +54,7 @@ async function runTesseractOnCanvas(
   }
 }
 
-function preprocessImageToCanvas(img: HTMLImageElement): HTMLCanvasElement {
+function drawResizedColorCanvas(img: HTMLImageElement): HTMLCanvasElement {
   const maxWidth = 2200;
   const scale = img.naturalWidth > maxWidth ? maxWidth / img.naturalWidth : 1;
   const width = Math.max(1, Math.round(img.naturalWidth * scale));
@@ -65,15 +65,22 @@ function preprocessImageToCanvas(img: HTMLImageElement): HTMLCanvasElement {
   canvas.height = height;
 
   const ctx = canvas.getContext("2d");
+  if (ctx) {
+    ctx.drawImage(img, 0, 0, width, height);
+  }
+  return canvas;
+}
+
+function applyOcrContrast(canvas: HTMLCanvasElement): HTMLCanvasElement {
+  const ctx = canvas.getContext("2d");
   if (!ctx) return canvas;
 
-  ctx.drawImage(img, 0, 0, width, height);
-  const imageData = ctx.getImageData(0, 0, width, height);
+  const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
   const data = imageData.data;
 
-  // Escala de grises + contraste suave para mejorar lectura de tickets térmicos
-  const contrast = 1.25;
-  const factor = (259 * (contrast * 100 + 255)) / (255 * (259 - contrast * 100));
+  // Escala de grises + contraste suave (delta 25 -> factor ~1.23) para mejorar lectura sin quemar sombras
+  const contrastDelta = 25;
+  const factor = (259 * (contrastDelta + 255)) / (255 * (259 - contrastDelta));
 
   for (let i = 0; i < data.length; i += 4) {
     const gray = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
@@ -94,6 +101,32 @@ function loadImageElement(src: string): Promise<HTMLImageElement> {
     img.onerror = () => reject(new Error("No se pudo cargar la imagen."));
     img.src = src;
   });
+}
+
+export async function renderPdfPreviewUrls(
+  file: File,
+  maxPages = 3
+): Promise<string[]> {
+  const pdfjs = await import("pdfjs-dist");
+  const basePath = process.env.NEXT_PUBLIC_BASE_PATH ?? "";
+  pdfjs.GlobalWorkerOptions.workerSrc = `${basePath}/pdf.worker.min.mjs`;
+
+  const arrayBuffer = await file.arrayBuffer();
+  const pdf = await pdfjs.getDocument({ data: arrayBuffer }).promise;
+  const pageLimit = Math.min(pdf.numPages, maxPages);
+  const previewUrls: string[] = [];
+
+  for (let pageNum = 1; pageNum <= pageLimit; pageNum++) {
+    const page = await pdf.getPage(pageNum);
+    const viewport = page.getViewport({ scale: 1.8 });
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(viewport.width);
+    canvas.height = Math.round(viewport.height);
+    await page.render({ canvas, viewport }).promise;
+    previewUrls.push(canvas.toDataURL("image/jpeg", 0.85));
+  }
+
+  return previewUrls;
 }
 
 async function extractFromPdf(
@@ -194,8 +227,9 @@ async function extractFromImage(
   try {
     const img = await loadImageElement(objectUrl);
     onProgress(20, "Mejorando contraste de la factura...");
-    const canvas = preprocessImageToCanvas(img);
+    const canvas = drawResizedColorCanvas(img);
     const previewUrl = canvas.toDataURL("image/jpeg", 0.9);
+    applyOcrContrast(canvas);
 
     const text = await runTesseractOnCanvas(canvas, onProgress, 25, 0.75);
     onProgress(100, "Lectura completada");

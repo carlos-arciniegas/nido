@@ -118,7 +118,7 @@ export function matchParsedLinesToInventory(
       action: "create",
       matchedItemId: null,
       matchConfidence: "none",
-      category: guessCategory(line.productName),
+      category: line.category ?? guessCategory(line.productName),
       quantity: line.quantity,
       unit: line.unit,
       unitPrice: line.unitPrice,

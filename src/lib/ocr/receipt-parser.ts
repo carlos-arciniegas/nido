@@ -1,3 +1,4 @@
+import type { CategoryId } from "../types.ts";
 import { todayIsoDate } from "../utils.ts";
 
 export interface ParsedReceiptLine {
@@ -7,6 +8,7 @@ export interface ParsedReceiptLine {
   unit: string;
   unitPrice: number;
   totalPrice: number;
+  category?: CategoryId;
 }
 
 export interface ParsedReceipt {
@@ -166,7 +168,49 @@ function detectStoreName(lines: string[]): string {
 }
 
 const PRICE_TOKEN_AT_END_RE =
-  /^(.*?)\s+(?:(?:USD|COP|MXN|EUR|PEN|CLP|ARS|DOP|RD\$|S\/|\$|€)\s*)?(\d+(?:[.,]\d{1,3})*)\s*$/i;
+  /^(.*?)\s+((?:USD|COP|MXN|EUR|PEN|CLP|ARS|DOP|RD\$|S\/|\$|€)\s*)?(\d+(?:[.,]\d{1,3})*)(?:\s*([*#])|\s+(IVA|EX|GR|[A-Za-z]))?\s*$/i;
+
+const STANDALONE_CALC_LINE_RE =
+  /^(\d+(?:[.,]\d+)?)\s*(?:(un|und|unid|unidades?|pz|pza|kg|kilos?|g|gr|grs|l|lt|lts|litros?|ml|paq|pack|caja|bot|bolsa)\b\s*)?[xX*]\s*((?:USD|COP|MXN|EUR|PEN|CLP|ARS|DOP|RD\$|S\/|\$|€)\s*)?(\d+(?:[.,]\d{1,3})*)(?:\s*=)?\s+((?:USD|COP|MXN|EUR|PEN|CLP|ARS|DOP|RD\$|S\/|\$|€)\s*)?(\d+(?:[.,]\d{1,3})*)(?:\s*([*#])|\s+(IVA|EX|GR|[A-Za-z]))?\s*$/i;
+
+function isValidTrailingFlag(
+  currencyPrefix: string | undefined,
+  priceToken: string,
+  symbolFlag: string | undefined,
+  wordFlag: string | undefined
+): boolean {
+  if (symbolFlag) return true;
+  if (!wordFlag) return true;
+  const upper = wordFlag.toUpperCase();
+  if (upper === "IVA" || upper === "EX" || upper === "GR") return true;
+  // Sufijo de 1 letra (ej. "4.50 G", "2.90 E"): solo válido si es mayúscula de impuesto y el número tiene moneda o separador decimal/miles (evita "500 G" o "1 L")
+  if (/^[ABCEGINTX]$/.test(wordFlag)) {
+    return Boolean(currencyPrefix?.trim()) || /[.,]/.test(priceToken);
+  }
+  return false;
+}
+
+function inferUnitFromName(name: string, currentUnit: string): string {
+  if (currentUnit !== "u") return currentUnit;
+  if (/\b\d+(?:[.,]\d+)?\s*(?:l|lt|lts|litros?)\b/i.test(name)) {
+    return "L";
+  }
+  if (/\b\d+(?:[.,]\d+)?\s*kg\b/i.test(name)) {
+    return "kg";
+  }
+  if (/\b\d+(?:[.,]\d+)?\s*(?:g|gr)\b/i.test(name)) {
+    return "paq";
+  }
+  return currentUnit;
+}
+
+function cleanProductBody(rawBody: string): string {
+  return rawBody
+    .replace(/^\d{6,}\s+/, "")
+    .replace(/^[\-–•*]+\s*/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
 
 export function parseReceiptText(rawText: string): ParsedReceipt {
   const rawLines = rawText
@@ -179,10 +223,15 @@ export function parseReceiptText(rawText: string): ParsedReceipt {
 
   let detectedTotal: number | null = null;
   const parsedLines: ParsedReceiptLine[] = [];
+  let pendingProductLine: string | null = null;
 
   for (const rawLine of rawLines) {
     const compact = rawLine.replace(/\s+/g, " ").trim();
-    if (compact.length < 3) continue;
+    if (compact.length < 2) continue;
+    if (compact === storeName) {
+      pendingProductLine = null;
+      continue;
+    }
 
     // Detectar línea de TOTAL (sin SUBTOTAL)
     if (
@@ -191,8 +240,9 @@ export function parseReceiptText(rawText: string): ParsedReceipt {
       ) &&
       !/subtotal|sub-total|sub total/i.test(compact)
     ) {
+      pendingProductLine = null;
       const priceMatch = compact.match(
-        /(?:USD|COP|MXN|EUR|PEN|CLP|ARS|DOP|RD\$|S\/|\$|€)?\s*(\d+(?:[.,]\d{1,3})*)\s*$/i
+        /(?:USD|COP|MXN|EUR|PEN|CLP|ARS|DOP|RD\$|S\/|\$|€)?\s*(\d+(?:[.,]\d{1,3})*)(?:\s*(?:[*#]|IVA|EX|GR|USD|COP|MXN|EUR|PEN|CLP|ARS|DOP|[A-Z]))?\s*$/i
       );
       if (priceMatch) {
         const val = parseAmount(priceMatch[1]);
@@ -203,20 +253,86 @@ export function parseReceiptText(rawText: string): ParsedReceipt {
       continue;
     }
 
-    if (NOISE_LINE_RE.test(compact)) {
+    const lineForNoiseCheck = compact.replace(/(\d)\s+(?:IVA|EX|GR)\s*$/i, "$1");
+    if (NOISE_LINE_RE.test(lineForNoiseCheck)) {
+      pendingProductLine = null;
       continue;
+    }
+
+    // Caso 0: Línea de cálculo independiente ("2 x 4.500  9.000", "0.485 KG x 3.20 = 1.55")
+    // que acompaña al nombre del producto en la línea inmediatamente anterior
+    const calcMatch = compact.match(STANDALONE_CALC_LINE_RE);
+    if (
+      calcMatch &&
+      pendingProductLine &&
+      isValidTrailingFlag(calcMatch[5], calcMatch[6], calcMatch[7], calcMatch[8])
+    ) {
+      const parsedQty = Number(calcMatch[1].replace(",", "."));
+      const parsedUnit = calcMatch[2] ? normalizeUnit(calcMatch[2]) : "u";
+      const parsedUnitPrice = parseAmount(calcMatch[4]);
+      const parsedTotal = parseAmount(calcMatch[6]);
+
+      if (
+        Number.isFinite(parsedQty) &&
+        parsedQty > 0 &&
+        parsedTotal !== null &&
+        parsedTotal > 0
+      ) {
+        const cleanBody = cleanProductBody(pendingProductLine);
+        if (cleanBody.length >= 2) {
+          const finalUnit = inferUnitFromName(cleanBody, parsedUnit);
+          const unitPrice =
+            parsedUnitPrice !== null && parsedUnitPrice > 0
+              ? parsedUnitPrice
+              : Math.round((parsedTotal / parsedQty) * 100) / 100;
+
+          parsedLines.push({
+            rawName: `${pendingProductLine} ${rawLine}`,
+            productName: toTitleCase(cleanBody),
+            quantity: Math.round(parsedQty * 100) / 100,
+            unit: finalUnit,
+            unitPrice,
+            totalPrice: parsedTotal,
+          });
+          pendingProductLine = null;
+          continue;
+        }
+      }
     }
 
     // Extraer precio al final de la línea
     const endMatch = compact.match(PRICE_TOKEN_AT_END_RE);
-    if (!endMatch) continue;
+    const hasValidPriceEnd =
+      endMatch !== null &&
+      isValidTrailingFlag(endMatch[2], endMatch[3], endMatch[4], endMatch[5]);
 
-    let body = endMatch[1].trim();
-    const priceToken = endMatch[2];
+    if (!hasValidPriceEnd || !endMatch) {
+      if (
+        compact !== storeName &&
+        !HEADER_IGNORE_RE.test(compact) &&
+        /[a-zA-ZáéíóúñÁÉÍÓÚÑ]{2,}/.test(compact)
+      ) {
+        pendingProductLine = compact;
+      } else {
+        pendingProductLine = null;
+      }
+      continue;
+    }
+
+    let body = endMatch[1].replace(/^\d{6,}\s+/, "").trim();
+    const priceToken = endMatch[3];
     const totalPrice = parseAmount(priceToken);
 
-    if (totalPrice === null || totalPrice <= 0) continue;
-    if (!/[a-zA-ZáéíóúñÁÉÍÓÚÑ]{2,}/.test(body)) continue;
+    if (totalPrice === null || totalPrice <= 0) {
+      pendingProductLine = null;
+      continue;
+    }
+    if (!/[a-zA-ZáéíóúñÁÉÍÓÚÑ]{2,}/.test(body)) {
+      pendingProductLine = null;
+      continue;
+    }
+
+    pendingProductLine = null;
 
     let quantity = 1;
     let unit = "u";
@@ -272,18 +388,9 @@ export function parseReceiptText(rawText: string): ParsedReceipt {
       }
     }
 
-    // Inferir unidad si viene en el nombre del producto (ej: "LECHE 1L", "ARROZ 1KG") y aún es "u"
-    if (unit === "u") {
-      if (/\b\d+(?:[.,]\d+)?\s*(?:l|lt|lts|litros?)\b/i.test(body)) {
-        unit = "L";
-      } else if (/\b\d+(?:[.,]\d+)?\s*kg\b/i.test(body)) {
-        unit = "kg";
-      } else if (/\b\d+(?:[.,]\d+)?\s*(?:g|gr)\b/i.test(body)) {
-        unit = "paq";
-      }
-    }
+    unit = inferUnitFromName(body, unit);
 
-    const cleanBody = body.replace(/^[\-–•*]+\s*/, "").replace(/\s+/g, " ").trim();
+    const cleanBody = cleanProductBody(body);
     if (cleanBody.length < 2) continue;
 
     const unitPrice =
